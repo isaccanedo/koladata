@@ -1,0 +1,47 @@
+# Enable build:{linux,mac} directives in the rc file
+common --enable_platform_specific_config
+
+# Enable Bzlmod for every Bazel command.
+common --enable_bzlmod
+
+# Enable unqualified Abseil status macros (RETURN_IF_ERROR, ASSIGN_OR_RETURN)
+common --copt=-DABSL_DEFINE_UNQUALIFIED_STATUS_MACROS
+common --host_copt=-DABSL_DEFINE_UNQUALIFIED_STATUS_MACROS
+
+# Enable unqualified Abseil status testing macros (EXPECT_OK, ASSERT_OK)
+common --copt=-DABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS
+common --host_copt=-DABSL_DEFINE_UNQUALIFIED_STATUS_TESTING_MACROS
+
+# Enable bazel_local_registry.
+#
+# TODO: Remove the local registry once Arolla is available through
+# the central registry.
+common --registry=file:%workspace%/bazel_local_registry
+common --registry=https://bcr.bazel.build
+
+# Disable the automatic creation of `__init__.py` files, as it prevents the use
+# of namespace packages during build time.
+#
+# The expectation is that this will eventually become the default behavior:
+#     https://github.com/bazelbuild/bazel/issues/7386#issuecomment-1806973756
+build --incompatible_default_to_explicit_init_py
+
+# Enable modern C++ features
+build:linux --cxxopt=-std=gnu++20
+build:linux --host_cxxopt=-std=gnu++20
+build:macos --cxxopt=-std=gnu++20
+build:macos --host_cxxopt=-std=gnu++20
+
+# Set the minimum compatible version of macOS (consider consulting
+# https://endoflife.date/macos for versions of macOS that are currently
+# maintained).
+build:macos --macos_minimum_os=12.0
+
+# AddressSanitizer configuration; enable with `--config=asan`.
+build:asan --strip=never
+build:asan --copt -fsanitize=address
+build:asan --copt -DADDRESS_SANITIZER  # used by absl
+build:asan --copt -O1
+build:asan --copt -g
+build:asan --copt -fno-omit-frame-pointer
+build:asan --linkopt -fsanitize=address

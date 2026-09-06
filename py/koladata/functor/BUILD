@@ -1,0 +1,277 @@
+# Copyright 2025 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Python tools for working with Koda functors.
+
+load("@pip_deps//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+load("//py/koladata/dynamic_deps:py_extension.bzl", "koladata_pybind_extension")
+
+package(default_visibility = [
+    "//koladata:internal",
+])
+
+licenses(["notice"])
+
+py_library(
+    name = "expr_container",
+    srcs = ["expr_container.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        ":tracing_decorator",
+        "//py:python_path",
+        "//py/koladata/expr:tracing_mode",
+        "//py/koladata/functions:predicates",
+        "//py/koladata/operators:kde_operators",
+    ],
+)
+
+py_test(
+    name = "expr_container_test",
+    srcs = ["expr_container_test.py"],
+    deps = [
+        ":expr_container",
+        "//py:python_path",
+        "//py/koladata:kd",
+        "//py/koladata/expr:introspection",
+        "//py/koladata/expr:tracing_mode",
+        "//py/koladata/testing",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+koladata_pybind_extension(
+    name = "py_functors_py_ext",
+    srcs = ["py_functors_clib.cc"],
+    deps = [
+        "//koladata:data_slice",
+        "//koladata/functor:auto_variables",
+        "//koladata/functor:call",
+        "//koladata/functor/parallel:executor",
+        "//py/koladata/base:wrap_utils",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_arolla//arolla/util",
+        "@com_google_arolla//py/arolla/abc:pybind11_utils",
+        "@com_google_arolla//py/arolla/py_utils",
+    ],
+)
+
+py_library(
+    name = "functions",
+    srcs = ["functions.py"],
+    deps = [
+        ":functor_factories",
+        ":substitute",
+        ":tracing_decorator",
+        "//py:python_path",
+        "//py/koladata/functor/visitor",
+        "//py/koladata/types:signature_utils",
+    ],
+)
+
+py_library(
+    name = "substitute",
+    srcs = ["substitute.py"],
+    deps = [
+        ":functor_factories",
+        "//py:python_path",
+        "//py/koladata/functions:attrs",
+        "//py/koladata/functor/visitor",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/types:data_item",
+        "//py/koladata/types:schema_constants",
+        "//py/koladata/types:signature_utils",
+    ],
+)
+
+py_library(
+    name = "functor_factories",
+    srcs = ["functor_factories.py"],
+    deps = [
+        ":py_functors_py_ext",
+        "//koladata/expr:expr_operators",
+        "//py:python_path",
+        "//py/koladata/base:py_functors_base_py_ext",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:introspection",
+        "//py/koladata/expr:tracing",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/operators:optools",
+        "//py/koladata/types:data_item",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:mask_constants",
+        "//py/koladata/types:py_boxing",
+        "//py/koladata/types:schema_constants",
+        "//py/koladata/types:signature_utils",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_test(
+    name = "functor_factories_test",
+    srcs = ["functor_factories_test.py"],
+    deps = [
+        ":boxing",
+        ":functor_factories",
+        "//py:python_path",
+        "//py/koladata:kd",
+        "//py/koladata/expr:expr_eval",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:introspection",
+        "//py/koladata/expr:view",
+        "//py/koladata/extension_types",
+        "//py/koladata/functions",
+        "//py/koladata/functions:object_factories",
+        "//py/koladata/functions:py_conversions",
+        "//py/koladata/functions:s11n",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/testing",
+        "//py/koladata/types:data_bag",
+        "//py/koladata/types:data_item",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:py_boxing",
+        "//py/koladata/types:schema_constants",
+        "//py/koladata/types:signature_utils",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_absl_py//absl/testing:parameterized",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_test(
+    name = "auto_variables_test",
+    srcs = ["auto_variables_test.py"],
+    deps = [
+        ":boxing",
+        ":functor_factories",
+        ":py_functors_py_ext",
+        "//py:python_path",
+        "//py/koladata:kd",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:introspection",
+        "//py/koladata/expr:view",
+        "//py/koladata/functions",
+        "//py/koladata/functions:attrs",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/testing",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:py_boxing",
+        "//py/koladata/types:schema_constants",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_library(
+    name = "tracing_decorator",
+    srcs = ["tracing_decorator.py"],
+    deps = [
+        ":functor_factories",
+        "//py:python_path",
+        "//py/koladata/expr:tracing_mode",
+        "//py/koladata/types:data_item",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:py_boxing",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_library(
+    name = "boxing",
+    srcs = ["boxing.py"],
+    deps = [
+        ":functor_factories",
+        "//py:python_path",
+        "//py/koladata/types:py_boxing",
+    ],
+)
+
+py_test(
+    name = "boxing_test",
+    srcs = ["boxing_test.py"],
+    deps = [
+        ":boxing",
+        ":functor_factories",
+        ":tracing_decorator",
+        "//py:python_path",
+        "//py/koladata:kd",
+        "//py/koladata/testing",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:py_boxing",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_test(
+    name = "tracing_decorator_test",
+    srcs = ["tracing_decorator_test.py"],
+    deps = [
+        ":boxing",
+        ":functor_factories",
+        ":tracing_decorator",
+        "//py:python_path",
+        requirement("ipython"),
+        "//py/koladata:kd",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:introspection",
+        "//py/koladata/extension_types",
+        "//py/koladata/functions",
+        "//py/koladata/operators:kde_operators",
+        "//py/koladata/testing",
+        "//py/koladata/types:data_bag",
+        "//py/koladata/types:data_item",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:schema_constants",
+        "@com_google_absl_py//absl/testing:absltest",
+        "@com_google_absl_py//absl/testing:parameterized",
+        "@com_google_arolla//py/arolla",
+    ],
+)
+
+py_test(
+    name = "tracing_decorator_with_future_annotations_test",
+    srcs = ["tracing_decorator_with_future_annotations_test.py"],
+    deps = [
+        ":boxing",
+        ":functor_factories",
+        ":tracing_decorator",
+        "//py:python_path",
+        "//py/koladata/extension_types",
+        "//py/koladata/testing",
+        "//py/koladata/types:data_slice",
+        "@com_google_absl_py//absl/testing:absltest",
+    ],
+)
+
+py_test(
+    name = "substitute_test",
+    srcs = ["substitute_test.py"],
+    deps = [
+        ":boxing",
+        ":expr_container",
+        ":functor_factories",
+        ":substitute",
+        ":tracing_decorator",
+        "//py:python_path",
+        "//py/koladata:kd",
+        "//py/koladata/expr:input_container",
+        "//py/koladata/expr:introspection",
+        "//py/koladata/testing",
+        "//py/koladata/types:data_slice",
+        "//py/koladata/types:schema_constants",
+        "@com_google_absl_py//absl/testing:absltest",
+    ],
+)

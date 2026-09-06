@@ -1,0 +1,110 @@
+# Copyright 2025 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from absl.testing import absltest
+from absl.testing import parameterized
+from arolla import arolla
+from koladata.expr import input_container
+from koladata.expr import view
+from koladata.operators import kde_operators
+from koladata.operators.tests.util import qtypes as test_qtypes
+from koladata.testing import testing
+from koladata.types import qtypes
+
+I = input_container.InputContainer('I')
+kde = kde_operators.kde
+DATA_SLICE = qtypes.DATA_SLICE
+DATA_BAG = qtypes.DATA_BAG
+kde_internal = kde_operators.internal
+
+QTYPES = frozenset([
+    (DATA_SLICE, DATA_BAG, DATA_SLICE),
+    (DATA_BAG, DATA_SLICE, DATA_SLICE),
+    (DATA_BAG, DATA_BAG, DATA_BAG),
+])
+
+
+class KodaInternalViewLshiftTest(parameterized.TestCase):
+
+  def test_slice_and_bag(self):
+    o = kde.new(x=1, y=2)
+    b = kde.attrs(o, x=3, z=4)
+    testing.assert_equivalent(
+        kde_internal.view.lshift(o, b).eval(),
+        kde.new(x=3, y=2, z=4).eval(),
+        schemas_equality=False,
+    )
+    testing.assert_equivalent(
+        kde_internal.view.lshift(b, o).eval(),
+        kde.new(x=1, y=2, z=4).eval(),
+        schemas_equality=False,
+    )
+
+  def test_two_bags(self):
+    o = kde.new()
+    b1 = kde.attrs(o, x=1, y=2)
+    b2 = kde.attrs(o, x=3, z=4)
+    testing.assert_equivalent(
+        o.with_bag(kde_internal.view.lshift(b1, b2)).eval(),
+        kde.new(x=3, y=2, z=4).eval(),
+        schemas_equality=False,
+    )
+
+  def test_null_bag(self):
+    o = kde.new()
+    b1 = kde.attrs(o, x=1, y=2)
+    null_bag = kde.item(None).get_bag()
+    testing.assert_equivalent(
+        o.with_bag(kde_internal.view.lshift(b1, null_bag)).eval(),
+        kde.new(x=1, y=2).eval(),
+        schemas_equality=False,
+    )
+    testing.assert_equivalent(
+        o.with_bag(kde_internal.view.lshift(null_bag, b1)).eval(),
+        kde.new(x=1, y=2).eval(),
+        schemas_equality=False,
+    )
+    testing.assert_equivalent(
+        o.with_bag(kde_internal.view.lshift(null_bag, null_bag)).eval(),
+        kde.new().eval(),
+        schemas_equality=False,
+    )
+
+  def test_error_for_two_slices(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        'at least one argument must be a DATA_BAG, this operation is'
+        ' not supported on two DATA_SLICEs',
+    ):
+      kde_internal.view.lshift(1, 2)
+
+  def test_qtype_signatures(self):
+    arolla.testing.assert_qtype_signatures(
+        kde_internal.view.lshift,
+        QTYPES,
+        possible_qtypes=test_qtypes.DETECT_SIGNATURES_QTYPES,  # pyrefly: ignore[bad-argument-type]
+    )
+
+  def test_view(self):
+    self.assertTrue(view.has_koda_view(kde_internal.view.lshift(I.x, I.y)))
+
+  def test_repr(self):
+    self.assertEqual(
+        repr(kde_internal.view.lshift(I.x, I.y)),
+        'I.x << I.y',
+    )
+
+
+if __name__ == '__main__':
+  absltest.main()

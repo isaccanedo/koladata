@@ -1,0 +1,209 @@
+# Copyright 2025 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import itertools
+
+from absl.testing import absltest
+from absl.testing import parameterized
+from arolla import arolla
+from koladata.expr import input_container
+from koladata.expr import view
+from koladata.functions import object_factories
+from koladata.operators import kde_operators
+from koladata.operators import optools
+from koladata.operators.tests.util import qtypes
+from koladata.testing import testing
+from koladata.types import data_bag
+from koladata.types import data_slice
+from koladata.types import jagged_shape
+from koladata.types import schema_constants
+
+
+I = input_container.InputContainer('I')
+
+bag = data_bag.DataBag.empty_mutable
+ds = data_slice.DataSlice.from_vals
+kd = kde_operators.kd
+kde = kde_operators.kde
+
+QTYPE_SIGNATURES = [
+    (
+        qtypes.JAGGED_SHAPE,
+        *args,
+        qtypes.NON_DETERMINISTIC_TOKEN,
+        qtypes.DATA_SLICE,
+    )
+    for args in itertools.product(
+        [qtypes.DATA_SLICE, arolla.UNSPECIFIED], repeat=4
+    )
+]
+
+
+class ListShapedTest(parameterized.TestCase):
+
+  @parameterized.parameters(
+      ([jagged_shape.create_shape()], dict()),
+      ([jagged_shape.create_shape([0])], dict()),
+      ([jagged_shape.create_shape([1])], dict(items=ds([2]))),
+      ([jagged_shape.create_shape([2], [2, 1])], dict()),
+      (
+          [jagged_shape.create_shape([2])],
+          dict(item_schema=schema_constants.OBJECT),
+      ),
+      (
+          [jagged_shape.create_shape([2])],
+          dict(item_schema=schema_constants.INT64),
+      ),
+      ([jagged_shape.create_shape([2])], dict(items=ds([[1, 2], [3]]))),
+      ([jagged_shape.create_shape([2])], dict(items=ds([[1, 'foo'], [3]]))),
+      (
+          [jagged_shape.create_shape([2])],
+          dict(
+              schema=bag().list_schema(item_schema=schema_constants.INT64),
+          ),
+      ),
+      (
+          [jagged_shape.create_shape([2])],
+          dict(
+              items=ds([[1, 2], [3]]),
+              schema=bag().list_schema(item_schema=schema_constants.INT64),
+          ),
+      ),
+      (
+          [jagged_shape.create_shape([2])],
+          dict(
+              itemid=bag()
+              .list_shaped(jagged_shape.create_shape([2]))
+              .get_itemid()
+          ),
+      ),
+  )
+  def test_value(self, args, kwargs):
+    actual = kd.lists.shaped(*args, **kwargs)
+    expected = bag().list_shaped(*args, **kwargs)
+    testing.assert_equal(actual[:].no_bag(), expected[:].no_bag())
+
+  def test_itemid(self):
+    itemid = kd.allocation.new_listid_shaped_as(ds([1, 1]))
+    x = kd.lists.shaped(
+        jagged_shape.create_shape([2]),
+        items=ds([['a', 'b'], ['c']]),
+        itemid=itemid,
+    )
+    testing.assert_equal(x[:].no_bag(), ds([['a', 'b'], ['c']]))
+    testing.assert_equal(x.no_bag().get_itemid(), itemid & kd.has(x))
+
+  def test_db_is_immutable(self):
+    lst = kd.lists.shaped(jagged_shape.create_shape([2]))
+    self.assertFalse(lst.is_mutable())
+
+  def test_adopt_values(self):
+    shape = jagged_shape.create_shape([2])
+    lst = kd.lists.implode(ds([[1, 2], [3]]))
+    lst2 = kd.lists.shaped(shape, lst)
+
+    testing.assert_equal(
+        lst2[:][:],
+        ds([[[1, 2]], [[3]]], schema_constants.INT32).with_bag(lst2.get_bag()),
+    )
+
+  def test_adopt_schema(self):
+    shape = jagged_shape.create_shape([2])
+    list_schema = kd.schema.list_schema(kd.uu_schema(a=schema_constants.INT32))
+    lst = kd.lists.shaped(shape, schema=list_schema)
+
+    testing.assert_equal(
+        lst[:].a.no_bag(), ds([[], []], schema_constants.INT32)
+    )
+
+  def test_wrong_shape_and_mask_from(self):
+    with self.assertRaisesRegex(
+        ValueError, 'expected JAGGED_SHAPE, got shape: DATA_BAG'
+    ):
+      kd.lists.shaped(object_factories.mutable_bag())
+
+  def test_incompatible_shape(self):
+    with self.assertRaisesRegex(ValueError, 'cannot be expanded'):
+      kd.lists.shaped(jagged_shape.create_shape([2]), items=ds([1, 2, 3]))
+
+  def test_schema_arg_error(self):
+    list_schema = kd.list_schema(item_schema=schema_constants.INT64)
+    with self.assertRaisesRegex(
+        ValueError, 'either a list schema or item schema, but not both'
+    ):
+      kd.lists.shaped(
+          jagged_shape.create_shape([2], [2, 1]),
+          item_schema=schema_constants.INT64,
+          schema=list_schema,
+      )
+
+  def test_wrong_arg_types(self):
+    shape = jagged_shape.create_shape([2], [2, 1])
+    with self.assertRaisesRegex(
+        ValueError, "schema's schema must be SCHEMA, got: INT32"
+    ):
+      kd.lists.shaped(shape, item_schema=42)
+    with self.assertRaisesRegex(
+        ValueError, "schema's schema must be SCHEMA, got: INT32"
+    ):
+      kd.lists.shaped(shape, schema=42)
+
+  def test_schema_errors(self):
+    with self.assertRaisesRegex(
+        ValueError,
+        r"""the schema for list items is incompatible.
+
+Expected schema for list items: BYTES
+Assigned schema for list items: INT32""",
+    ):
+      kd.lists.shaped(
+          jagged_shape.create_shape([2]),
+          items=ds([[1, 2], [3]]),
+          item_schema=schema_constants.BYTES,
+      )
+
+  def test_non_determinism(self):
+    shape = jagged_shape.create_shape([2])
+    items = ds([[1, 2], [3]]).freeze_bag()
+    expr = kde.lists.shaped(shape, items=items)
+    res_1 = expr.eval()
+    res_2 = expr.eval()
+    self.assertNotEqual(
+        res_1.get_bag().fingerprint, res_2.get_bag().fingerprint
+    )
+    testing.assert_equal(res_1[:].no_bag(), res_2[:].no_bag())
+
+  def test_qtype_signatures(self):
+    arolla.testing.assert_qtype_signatures(
+        kde.lists.shaped,
+        QTYPE_SIGNATURES,  # pyrefly: ignore[bad-argument-type]
+        possible_qtypes=qtypes.DETECT_SIGNATURES_QTYPES,  # pyrefly: ignore[bad-argument-type]
+    )
+
+  def test_view(self):
+    self.assertTrue(view.has_koda_view(kde.lists.shaped(I.x)))
+
+  def test_alias(self):
+    self.assertTrue(optools.equiv_to_op(kde.lists.shaped, kde.list_shaped))
+
+  def test_repr(self):
+    self.assertEqual(
+        repr(kde.lists.shaped(I.x, schema=I.y)),
+        'kd.lists.shaped(I.x, unspecified, item_schema=unspecified,'
+        ' schema=I.y, itemid=unspecified)',
+    )
+
+
+if __name__ == '__main__':
+  absltest.main()

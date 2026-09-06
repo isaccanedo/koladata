@@ -1,0 +1,1575 @@
+# Copyright 2025 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import dataclasses
+import gc
+import importlib
+import math
+import sys
+import types as _py_types
+from typing import Any, Optional
+
+from absl.testing import absltest
+from absl.testing import parameterized
+from koladata.functions import functions as fns
+from koladata.functions import object_factories
+from koladata.functions import py_conversions
+from koladata.operators import kde_operators
+from koladata.testing import testing
+from koladata.types import data_slice
+from koladata.types import schema_constants
+
+
+kde = kde_operators.kde
+ds = data_slice.DataSlice.from_vals
+
+
+def mutable_obj():
+  return object_factories.mutable_bag().obj()
+
+
+@dataclasses.dataclass(frozen=True)
+class Obj1:
+  a: int = 123
+  b: str = 'abc'
+
+
+@dataclasses.dataclass
+class A:
+  y: int
+
+
+@dataclasses.dataclass
+class B:
+  x: int
+
+
+@dataclasses.dataclass
+class C:
+  a: A
+  b: B
+
+
+class ToPyTest(parameterized.TestCase):
+
+  def test_empty_slice(self):
+    self.assertEqual(py_conversions.to_py(ds([])), [])
+
+  def test_multi_dimensional_slice(self):
+    self.assertEqual(
+        py_conversions.to_py(
+            ds([
+                [fns.list([1, 2]), fns.list([3, 4])],
+                [fns.list([5, 6]), fns.list([7, 8])],
+            ]),
+        ),
+        [[[1, 2], [3, 4]], [[5, 6], [7, 8]]],
+    )
+
+  def test_list(self):
+    root = mutable_obj()
+    root.none_list_value = []
+    root.none_list_value.append(None)
+    with self.assertRaisesRegex(
+        ValueError, 'the schema for list items is incompatible'
+    ):
+      root.none_list_value.append(1)
+
+    root.list_value = fns.list()
+    root.list_value.append(1)
+    root.list_value.append(2)
+    nested_values = ds([[1, 2], [3, 4, 5]])
+    root.nested_list = fns.implode(fns.implode(nested_values))
+    root.empty_list = []
+
+    @dataclasses.dataclass
+    class Obj:
+      list_value: list[int]
+      nested_list: list[list[int]]
+      empty_list: list[int]
+      none_list_value: list[None]
+
+    expected = Obj(
+        list_value=[1, 2],
+        nested_list=[[1, 2], [3, 4, 5]],
+        empty_list=[],
+        none_list_value=[None],
+    )
+
+    py_obj = py_conversions.to_py(root, max_depth=4)
+
+    self.assertEqual(expected, py_obj)
+    self.assertEqual(py_obj, expected)
+
+  def test_schema_in_metadata(self):
+    foo_schema = kde.schema.new_schema(bar=schema_constants.STRING)
+    foo_schema = kde.core.with_metadata(
+        foo_schema, bar=kde.schema.named_schema('bar')
+    )
+    foo = kde.new(schema=foo_schema, bar=kde.slice(['a']))
+    res = py_conversions.to_pytree(foo.eval())
+    self.assertEqual(res, [{'bar': 'a'}])
+
+  def test_list_object_ownership(self):
+    entity = fns.new(a=1, b='x')
+    lst = fns.list([entity, entity, entity]).to_py()
+    gc.collect()
+    # Check that list elements references are still valid.
+    self.assertEqual(lst[0], lst[1])
+    self.assertEqual(lst[0], lst[2])
+    self.assertEqual(lst[1], lst[2])
+
+  def test_same_list(self):
+    lst = fns.list([1, 2, 3])
+    obj = fns.obj(a=lst, b=lst)
+    res = obj.to_py(obj_as_dict=True)
+    self.assertEqual(
+        res, {'a': [1, 2, 3], 'b': [1, 2, 3]}
+    )
+    self.assertEqual(id(res['a']), id(res['b']))
+    res = py_conversions.to_py(obj)
+    self.assertEqual(id(res.a), id(res.b))
+
+  def test_same_objects_are_cached(self):
+    obj = fns.obj(x=123)
+    lst = fns.list([1, 2, 3])
+    d = fns.dict({'a': 1, 'b': 2})
+    primitive = 'abc'
+    obj = fns.obj(
+        o1=obj, o2=obj, l1=lst, l2=lst, d1=d, d2=d, p1=primitive, p2=primitive
+    )
+    res = py_conversions.to_py(obj)
+    self.assertEqual(id(res.o1), id(res.o2))
+    self.assertEqual(id(res.l1), id(res.l2))
+    self.assertEqual(id(res.d1), id(res.d2))
+    self.assertNotEqual(id(res.p1), id(res.p2))
+
+  @parameterized.named_parameters(
+      ('other_class', False),
+      ('same_class', True),
+  )
+  def test_dict(self, pass_class):
+    root = mutable_obj()
+    root.dict_value = fns.dict()
+    root.dict_value['key_1'] = 'value_1'
+    root.dict_value['key_2'] = 'value_2'
+    root.empty_dict = {}
+
+    @dataclasses.dataclass
+    class Obj:
+      dict_value: Optional[dict[str, str]] = None
+      empty_dict: Optional[dict[str, str]] = None
+
+    expected = Obj(
+        dict_value={'key_1': 'value_1', 'key_2': 'value_2'},
+        empty_dict={},
+    )
+
+    output_class = Obj if pass_class else None
+
+    py_obj = py_conversions.to_py(root, max_depth=-1, output_class=output_class)
+
+    self.assertEqual(expected, py_obj)
+    self.assertEqual(py_obj, expected)
+
+  def test_output_class(self):
+    @dataclasses.dataclass
+    class Obj2:
+      o1: Obj1
+      o2: Obj1
+      i: int
+
+    root = fns.new(
+        o1=fns.obj(a=1, b='x'), o2=fns.obj(a=2, b='y'), i=fns.int64(3)
+    )
+
+    o1 = Obj1(a=1, b='x')
+    o2 = Obj1(a=2, b='y')
+    root_obj = Obj2(o1=o1, o2=o2, i=3)
+
+    converted = py_conversions.to_py(root, output_class=Obj2)
+    self.assertEqual(root_obj, converted)
+
+  def test_output_class_missing_entities_ignored(self):
+    @dataclasses.dataclass
+    class Obj2:
+      o1: Obj1
+      o2: Obj1
+      i: int
+
+    root = fns.new(
+        o1=fns.obj(a=1, b='x'),
+        o2=fns.obj(a=2, b='y'),
+        extra_entity=fns.new(text='abc'),
+        extra_object=fns.obj(text='abc'),
+        extra_list=fns.list([1, 2, 3]),
+        extra_dict=fns.dict({'a': 1, 'b': 2}),
+        i=fns.int64(3),
+    )
+
+    o1 = Obj1(a=1, b='x')
+    o2 = Obj1(a=2, b='y')
+    root_obj = Obj2(o1=o1, o2=o2, i=3)
+    converted = py_conversions.to_py(root, output_class=Obj2)
+    self.assertEqual(converted, root_obj)
+
+  def test_output_class_with_any_field(self):
+    @dataclasses.dataclass
+    class ObjWithAny:
+      data_entity: Any
+      data_obj: Any
+      items: list[Any]
+      mapping: dict[str, Any]
+
+    root = fns.new(
+        data_entity=fns.new(a=1, b='x'),
+        data_obj=fns.obj(a=2, b='y'),
+        items=[fns.obj(c=2), fns.obj(c=3)],
+        mapping=fns.dict({'k': fns.obj(e=4)}),
+    )
+
+    converted = py_conversions.to_py(root, output_class=ObjWithAny)
+    self.assertIsInstance(converted, ObjWithAny)
+    self.assertEqual(converted.data_entity.a, 1)
+    self.assertEqual(converted.data_entity.b, 'x')
+    self.assertEqual(converted.data_obj.a, 2)
+    self.assertEqual(converted.data_obj.b, 'y')
+    self.assertEqual(converted.items[0].c, 2)
+    self.assertEqual(converted.items[1].c, 3)
+    self.assertEqual(converted.mapping['k'].e, 4)
+
+  def test_output_class_empty_entity(self):
+    @dataclasses.dataclass
+    class SomeClass:
+      y: int | None = None
+
+    converted = py_conversions.to_py(fns.new(), output_class=SomeClass)
+    self.assertEqual(converted, SomeClass(y=None))
+
+  def test_same_koda_object_mapped_to_different_python_classes_fails(self):
+
+    a = fns.new(x=1, y=2)
+
+    with self.assertRaisesRegex(
+        ValueError, 'same object is reached with different classes: . and .'
+    ):
+      _ = py_conversions.to_py(fns.new(a=a, b=a), output_class=C)
+
+  def test_output_class_primitive_types_in_dataclass(self):
+    @dataclasses.dataclass
+    class Obj:
+      x1: int
+      x2: int
+      y: float
+
+    root = fns.obj(x1=123, x2=456, y='abc')
+    with self.assertRaisesRegex(
+        ValueError, 'value is text, but requested output class is not str'
+    ):
+      _ = py_conversions.to_py(root, output_class=Obj)
+
+    converted = py_conversions.to_py(
+        fns.obj(x1=123, x2=fns.int64(456), y=3.0), output_class=Obj
+    )
+    self.assertAlmostEqual(converted, Obj(x1=123, x2=456, y=3.0))
+
+  def test_output_class_optional(self):
+    @dataclasses.dataclass
+    class ObjWithOptional:
+      o1: Optional[Obj1]
+      o2: Obj1 | None
+
+    root = fns.obj(o1=fns.obj(a=1, b='x'), o2=fns.obj(a=1, b='x'))
+
+    o1 = Obj1(a=1, b='x')
+    root_obj = ObjWithOptional(o1=o1, o2=o1)
+
+    converted = py_conversions.to_py(root, output_class=ObjWithOptional)
+
+    self.assertEqual(converted, root_obj)
+
+  def test_output_class_missing_data_raises(self):
+    @dataclasses.dataclass
+    class ObjTwoAttrs:
+      a: int
+      b: int
+
+    o = fns.obj(a=fns.int32(None))
+    with self.assertRaisesRegex(
+        ValueError, 'field cannot have missing values: a'
+    ):
+      _ = py_conversions.to_py(o, output_class=ObjTwoAttrs)
+
+    with self.assertRaisesRegex(
+        TypeError, "missing 1 required positional argument: 'b'"
+    ):
+      _ = py_conversions.to_py(fns.obj(a=123), output_class=ObjTwoAttrs)
+
+  def test_output_class_missing_data_works_with_optional(self):
+    @dataclasses.dataclass
+    class ObjWithOptional:
+      a: int | None
+
+    o = fns.obj(a=fns.int32(None))
+    x = py_conversions.to_py(o, output_class=ObjWithOptional)
+    self.assertEqual(x, ObjWithOptional(a=None))
+
+  def test_output_class_default_value(self):
+    @dataclasses.dataclass
+    class ObjWithDefaultValue:
+      x: int
+      y: str = 'y'
+
+    @dataclasses.dataclass
+    class ObjWithDefaultValue2:
+      x: int = 1
+
+    root = fns.obj(
+        x=1,
+    )
+    expected = ObjWithDefaultValue(x=1, y='y')
+
+    converted = py_conversions.to_py(root, output_class=ObjWithDefaultValue)
+    self.assertIs(converted.__class__, expected.__class__)
+    self.assertEqual(expected, converted)
+
+    with self.assertRaisesRegex(
+        ValueError, 'field cannot have missing values: x'
+    ):
+      _ = py_conversions.to_py(
+          fns.new(x=None), output_class=ObjWithDefaultValue2
+      )
+    with self.assertRaisesRegex(
+        ValueError, 'field cannot have missing values: x'
+    ):
+      _ = py_conversions.to_py(
+          fns.new(x=fns.int32(None)), output_class=ObjWithDefaultValue2
+      )
+
+  def test_output_class_union_not_supported(self):
+    @dataclasses.dataclass
+    class ObjWithUnion:
+      o1: Obj1 | int
+
+    root = fns.obj(o1=fns.obj(a=1, b='x'))
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'only unions `SomeType | None` are supported ; got instead:'
+        ' __main__.Obj1 | int',
+    ):
+      _ = py_conversions.to_py(root, output_class=ObjWithUnion)
+
+  def test_output_class_list(self):
+
+    obj = fns.obj(a=1, b='x')
+    root = fns.obj(obj_list=fns.list([obj, obj]))
+
+    o1 = Obj1(a=1, b='x')
+
+    @dataclasses.dataclass
+    class ObjWithList:
+      obj_list: list[Obj1]
+
+    root_obj = ObjWithList(obj_list=[o1, o1])
+
+    converted = py_conversions.to_py(
+        root, max_depth=4, output_class=ObjWithList
+    )
+    self.assertIs(converted.__class__, root_obj.__class__)
+    self.assertIs(converted.obj_list[0].__class__, o1.__class__)
+
+    self.assertEqual(converted, root_obj)
+    self.assertEqual(root_obj, converted)
+
+  def test_output_class_dict_values(self):
+
+    obj = fns.obj(a=1, b='x')
+    root = fns.obj(
+        obj_dict_values=fns.dict({'c': obj, 'd': obj}),
+    )
+
+    o1 = Obj1(a=1, b='x')
+
+    @dataclasses.dataclass
+    class ObjWithDict:
+      obj_dict_values: dict[str, Obj1]
+
+    root_obj = ObjWithDict(obj_dict_values={'c': o1, 'd': o1})
+
+    converted = py_conversions.to_py(
+        root, max_depth=5, output_class=ObjWithDict
+    )
+    self.assertIs(converted.__class__, root_obj.__class__)
+    self.assertIs(converted.obj_dict_values['c'].__class__, o1.__class__)
+
+    self.assertEqual(converted, root_obj)
+    self.assertEqual(root_obj, converted)
+
+  def test_output_class_dict_keys(self):
+    root = mutable_obj()
+    root.obj_dict_keys = fns.dict()
+    root.obj_dict_keys[fns.obj(a=1, b='x')] = 'c'
+
+    o1 = Obj1(a=1, b='x')
+
+    @dataclasses.dataclass
+    class ObjWithDict:
+      obj_dict_keys: dict[Obj1, str]
+
+    root_obj = ObjWithDict(obj_dict_keys={o1: 'c'})
+
+    converted = py_conversions.to_py(
+        root, max_depth=5, output_class=root_obj.__class__
+    )
+    self.assertIs(converted.__class__, root_obj.__class__)
+    self.assertIs(
+        list(converted.obj_dict_keys.keys())[0].__class__, o1.__class__
+    )
+
+    self.assertEqual(converted, root_obj)
+    self.assertEqual(root_obj, converted)
+
+  def test_output_class_dict(self):
+
+    root = fns.obj(
+        obj_dict_values=fns.dict({'c': fns.obj(a=1, b='x')}),
+        obj_dict_keys=fns.dict(fns.obj(a=2, b='y'), 'c'),
+    )
+
+    o1 = Obj1(a=1, b='x')
+    o2 = Obj1(a=2, b='y')
+
+    @dataclasses.dataclass
+    class ObjWithDict:
+      obj_dict_values: dict[str, Obj1]
+      obj_dict_keys: dict[Obj1, str]
+
+    root_obj = ObjWithDict(obj_dict_values={'c': o1}, obj_dict_keys={o2: 'c'})
+
+    converted = py_conversions.to_py(
+        root, max_depth=5, output_class=root_obj.__class__
+    )
+    self.assertIs(converted.__class__, root_obj.__class__)
+    self.assertIs(converted.obj_dict_values['c'].__class__, o1.__class__)
+    self.assertIs(
+        list(converted.obj_dict_keys.keys())[0].__class__, o1.__class__
+    )
+
+    self.assertEqual(converted, root_obj)
+    self.assertEqual(root_obj, converted)
+
+  def test_output_class_for_dict_properly_checked(self):
+    data = {'a': 1, 'b': '2'}
+    root = fns.dict(data)
+
+    expected = Obj1(a=1, b='2')
+    res = py_conversions.to_py(root, output_class=Obj1)
+    self.assertEqual(res, expected)
+
+    res = py_conversions.to_py(root, output_class=Any)
+    self.assertEqual(res, data)
+
+    res = py_conversions.to_py(root, output_class=dict[str, Any])
+    self.assertEqual(res, data)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'keys must be strings when converting dict to dataclass',
+    ):
+      _ = py_conversions.to_py(fns.dict({1: 2}), output_class=Obj1)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'could not get type for attribute __keys__; only dataclasses or'
+        r" SimpleNamespace are supported; got instead: <class 'int'>",
+    ):
+      _ = py_conversions.to_py(root, output_class=int)
+
+    # Test type mismatch error. Obj1 expects b to be str, but we pass int.
+    root_invalid = fns.dict({'a': 1, 'b': 2})
+    with self.assertRaisesRegex(
+        ValueError,
+        'value is int32, but requested output class is not int',
+    ):
+      _ = py_conversions.to_py(root_invalid, output_class=Obj1)
+
+  def test_output_class_dict_as_obj(self):
+    root = py_conversions.from_py(
+        {'a': 1, 'b': 'x', 'c': {'a': 1, 'b': 'x'}, 'd': {'e': 1}}
+    )
+
+    @dataclasses.dataclass
+    class ObjWithDict:
+      a: int
+      b: str
+      c: Obj1
+      d: _py_types.SimpleNamespace
+
+    root_obj = ObjWithDict(
+        a=1, b='x', c=Obj1(a=1, b='x'), d=_py_types.SimpleNamespace(e=1)
+    )
+
+    converted = py_conversions.to_py(
+        root, max_depth=5, output_class=ObjWithDict
+    )
+    self.assertEqual(converted, root_obj)
+
+  def test_output_class_shallow(self):
+
+    root = fns.obj(a=1, b='x')
+
+    root_obj = Obj1(a=1, b='x')
+
+    converted = py_conversions.to_py(root, output_class=Obj1)
+    self.assertIs(converted.__class__, root_obj.__class__)
+
+  def test_output_class_in_slice(self):
+
+    root = fns.slice([fns.obj(a=1, b='x'), fns.obj(a=2, b='y')])
+
+    converted = py_conversions.to_py(root, output_class=Obj1)
+    self.assertEqual(converted, [Obj1(a=1, b='x'), Obj1(a=2, b='y')])
+
+  def test_same_obj_in_slice(self):
+    o1 = fns.obj(a=1, b='x')
+
+    root = fns.slice([o1, o1])
+
+    root_obj = Obj1(a=1, b='x')
+
+    converted = py_conversions.to_py(root, output_class=Obj1)
+    self.assertEqual(converted, [root_obj, root_obj])
+
+  def test_output_class_primitive(self):
+    converted = py_conversions.to_py(fns.float32(3.14), output_class=float)
+    self.assertAlmostEqual(converted, 3.14, places=2)
+
+    converted = py_conversions.to_py(fns.float64(3.14), output_class=float)
+    self.assertAlmostEqual(converted, 3.14, places=2)
+
+    converted = py_conversions.to_py(
+        fns.item(3.14, schema=schema_constants.OBJECT), output_class=float
+    )
+    self.assertAlmostEqual(converted, 3.14, places=2)
+
+    with self.assertRaisesRegex(
+        ValueError, 'value is float, but requested output class is not float'
+    ):
+      _ = py_conversions.to_py(fns.float32(3.14), output_class=str)
+
+    with self.assertRaisesRegex(
+        ValueError, 'value is float, but requested output class is not float'
+    ):
+      _ = py_conversions.to_py(fns.float32(3.14), output_class=int)
+
+    with self.assertRaisesRegex(
+        ValueError, 'value is int32, but requested output class is not int'
+    ):
+      _ = py_conversions.to_py(fns.int32(3), output_class=float)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'value is missing, but requested output class is not optional',
+    ):
+      _ = py_conversions.to_py(ds(None), output_class=int)
+
+    res = py_conversions.to_py(fns.item(None), output_class=int | None)
+    self.assertIsNone(res)
+
+    with self.assertRaisesRegex(
+        ValueError, 'value is bool, but requested output class is not bool'
+    ):
+      _ = py_conversions.to_py(fns.bool(True), output_class=int)
+
+  def test_output_class_primitive_float_with_any(self):
+    converted = py_conversions.to_py(fns.float32(3.14), output_class=Any)
+    self.assertAlmostEqual(converted, 3.14, places=2)
+
+    converted = py_conversions.to_py(fns.float64(3.14), output_class=Any)
+    self.assertAlmostEqual(converted, 3.14, places=2)
+
+    converted = py_conversions.to_py(
+        fns.item(3.14, schema=schema_constants.OBJECT), output_class=Any
+    )
+    self.assertAlmostEqual(converted, 3.14, places=2)
+
+  @parameterized.parameters(
+      (fns.int32(3), 3),
+      (fns.int64(3), 3),
+      (fns.str('abc'), 'abc'),
+      (fns.bytes(b'abc'), b'abc'),
+      (fns.bool(True), True),
+  )
+  def test_output_class_primitive_with_any(self, input_type, expected_res):
+    converted = py_conversions.to_py(input_type, output_class=Any)
+    self.assertEqual(converted, expected_res)
+
+    converted = py_conversions.to_py(fns.float64(3.14), output_class=Any)
+    self.assertAlmostEqual(converted, 3.14, places=2)
+
+    converted = py_conversions.to_py(
+        fns.item(3.14, schema=schema_constants.OBJECT), output_class=Any
+    )
+    self.assertAlmostEqual(converted, 3.14, places=2)
+
+  def test_sparse_slice_with_output_class(self):
+    s = ds([1, 2, None, 3, None])
+    self.assertEqual(s.to_py(output_class=int | None), [1, 2, None, 3, None])
+    with self.assertRaisesRegex(
+        ValueError,
+        'value is missing, but requested output class is not optional',
+    ):
+      _ = py_conversions.to_py(s, output_class=int)
+
+  def test_sparse_list_with_output_class(self):
+    s = fns.list([1, 2, None, 3, None])
+    self.assertEqual(
+        s.to_py(output_class=list[int | None]), [1, 2, None, 3, None]
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        'value is missing, but requested output class is not optional',
+    ):
+      _ = py_conversions.to_py(s, output_class=list[int])
+
+  def test_sparse_tuple_with_output_class(self):
+    s = fns.list([1, 2, None, 3, None])
+    self.assertEqual(
+        s.to_py(output_class=tuple[int | None, ...]), (1, 2, None, 3, None)
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        'value is missing, but requested output class is not optional',
+    ):
+      _ = py_conversions.to_py(s, output_class=tuple[int, ...])
+
+  def test_sparse_dict_with_output_class(self):
+    s = fns.dict({'a': 1, 'b': 2, 'c': None, None: 3})
+    self.assertEqual(
+        s.to_py(output_class=dict[str | None, int | None]),
+        {'a': 1, 'b': 2, 'c': None},
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        'value is missing, but requested output class is not optional',
+    ):
+      _ = py_conversions.to_py(s, output_class=dict[str, int])
+
+  def test_sparse_obj_with_output_class(self):
+    s = fns.obj(x=[1, 2, None, 3, None])
+
+    @dataclasses.dataclass
+    class SparseObj:
+      x: list[int | None]
+
+    @dataclasses.dataclass
+    class DenseObj:
+      x: list[int]
+
+    self.assertEqual(
+        s.to_py(output_class=SparseObj), SparseObj(x=[1, 2, None, 3, None])
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        'value is missing, but requested output class is not optional',
+    ):
+      _ = py_conversions.to_py(s, output_class=DenseObj)
+
+  def test_sparse_obj_with_output_class_simple_namespace(self):
+    s = fns.obj(x=[1, 2, None, 3, None])
+
+    self.assertEqual(
+        s.to_py(output_class=_py_types.SimpleNamespace),
+        _py_types.SimpleNamespace(x=[1, 2, None, 3, None]),
+    )
+
+  def test_output_class_list_with_primitive(self):
+    root = fns.list([1, 2, 3])
+
+    converted = py_conversions.to_py(root, output_class=list[int])
+    self.assertEqual(converted, [1, 2, 3])
+    self.assertIs(converted.__class__, list)
+
+    converted = py_conversions.to_py(
+        root, output_class=_py_types.SimpleNamespace
+    )
+    self.assertEqual(converted, [1, 2, 3])
+    self.assertIs(converted.__class__, list)
+
+    converted = py_conversions.to_py(root, output_class=tuple[int, ...])
+    self.assertEqual(converted, (1, 2, 3))
+    self.assertIs(converted.__class__, tuple)
+
+    with self.assertRaisesRegex(
+        ValueError, 'value is int32, but requested output class is not int'
+    ):
+      _ = py_conversions.to_py(root, output_class=list[str])
+    with self.assertRaisesRegex(
+        ValueError, 'only dataclasses or SimpleNamespace are supported'
+    ):
+      _ = py_conversions.to_py(root, output_class=int)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'expected list class; got instead: dict.int. str.',
+    ):
+      _ = py_conversions.to_py(root, output_class=dict[int, str])
+
+  def test_output_class_dict_with_primitive(self):
+    root = fns.dict({'a': 1, 'b': 2})
+    converted = py_conversions.to_py(root, output_class=dict[str, int])
+    self.assertEqual(converted, {'a': 1, 'b': 2})
+    self.assertIs(converted.__class__, dict)
+
+    converted = py_conversions.to_py(
+        root, output_class=_py_types.SimpleNamespace
+    )
+    self.assertEqual(converted, _py_types.SimpleNamespace(a=1, b=2))
+    self.assertIs(converted.__class__, _py_types.SimpleNamespace)
+
+    with self.assertRaisesRegex(
+        ValueError, r'expected dict class; got instead: list.int.'
+    ):
+      _ = py_conversions.to_py(root, output_class=list[int])
+
+  def test_output_class_dict_fails_with_non_dict(self):
+    with self.assertRaisesRegex(
+        ValueError, 'expected dict class; got instead: list.int.'
+    ):
+      _ = py_conversions.to_py(
+          fns.dict({'a': 1, 'b': 2}), output_class=list[int]
+      )
+    with self.assertRaisesRegex(
+        ValueError, 'expected dict class; got instead: list.int.'
+    ):
+      _ = py_conversions.to_py(fns.dict(), output_class=list[int])
+
+  def test_output_class_extra_data_is_dropped(self):
+    @dataclasses.dataclass
+    class Obj:
+      a: int
+      b: str
+
+    result = py_conversions.to_py(
+        fns.obj(a=1, b='x', c=2, d=None, e=fns.obj(z=1)),
+        output_class=Obj,
+    )
+    self.assertEqual(result, Obj(a=1, b='x'))
+
+  def test_output_class_too_many_args_works_with_missing(self):
+    @dataclasses.dataclass
+    class Obj:
+      a: int
+      b: str
+
+    x = py_conversions.to_py(
+        fns.new(a=1, b='x', c=1.0),
+        output_class=Obj,
+    )
+    self.assertEqual(x, Obj(a=1, b='x'))
+
+  def test_output_class_too_few_args(self):
+    @dataclasses.dataclass
+    class Obj:
+      a: int
+      b: str
+      c: float
+
+    with self.assertRaisesRegex(
+        TypeError, "missing 1 required positional argument: 'c'"
+    ):
+      _ = py_conversions.to_py(
+          fns.obj(a=1, b='x'),
+          output_class=Obj,
+      )
+
+  def test_output_class_too_few_args_works_with_default_value(self):
+    @dataclasses.dataclass
+    class Obj:
+      a: int
+      b: str
+      c: float = 3.14
+
+    x = py_conversions.to_py(
+        fns.obj(a=1, b='x'),
+        output_class=Obj,
+    )
+    self.assertEqual(x, Obj(a=1, b='x'))
+
+  def test_output_class_unsupported_type(self):
+    class Obj:
+      a: Obj1
+
+    with self.assertRaisesRegex(
+        ValueError, 'only dataclasses or SimpleNamespace are supported'
+    ):
+      _ = py_conversions.to_py(
+          fns.obj(a=fns.obj(a=1)),
+          output_class=Obj,
+      )
+
+  def test_output_class_simple_namespace_in_dataclass(self):
+    @dataclasses.dataclass
+    class Obj:
+      a: int
+      b: str
+      c: _py_types.SimpleNamespace
+
+    root = fns.obj(a=1, b='x', c=fns.obj(d=2, e='y', f=fns.obj(g=3, h='z')))
+    output_obj = Obj(
+        a=1,
+        b='x',
+        c=_py_types.SimpleNamespace(
+            d=2, e='y', f=_py_types.SimpleNamespace(g=3, h='z')
+        ),
+    )
+    converted = py_conversions.to_py(
+        root, max_depth=5, output_class=output_obj.__class__
+    )
+    self.assertEqual(converted, output_obj)
+
+  def test_output_class_simple_namespace_in_simple_namespace(self):
+
+    root = fns.obj(a=1, b='x', c=fns.obj(d=2, e='y', f=fns.obj(g=3, h='z')))
+    output_object = _py_types.SimpleNamespace(
+        a=1,
+        b='x',
+        c=_py_types.SimpleNamespace(
+            d=2, e='y', f=_py_types.SimpleNamespace(g=3, h='z')
+        ),
+    )
+    converted = py_conversions.to_py(
+        root, max_depth=5, output_class=output_object.__class__
+    )
+    self.assertEqual(converted, output_object)
+
+  def test_output_class_simple_namespace_in_list(self):
+
+    root = fns.obj(l=fns.list([fns.obj(g=3, h='z')]))
+    output_class = _py_types.SimpleNamespace(
+        l=[_py_types.SimpleNamespace(g=3, h='z')]
+    )
+    converted = py_conversions.to_py(
+        root, max_depth=5, output_class=_py_types.SimpleNamespace
+    )
+    self.assertIs(converted.__class__, _py_types.SimpleNamespace)
+    self.assertIs(converted.l[0].__class__, _py_types.SimpleNamespace)
+    self.assertEqual(converted, output_class)
+
+  def test_output_class_simple_namespace_in_dict(self):
+    root = fns.obj(d=fns.dict({'a': fns.obj(g=3, h='z')}))
+    output_class = _py_types.SimpleNamespace(
+        d=_py_types.SimpleNamespace(a=_py_types.SimpleNamespace(g=3, h='z'))
+    )
+    converted = py_conversions.to_py(
+        root, max_depth=5, output_class=_py_types.SimpleNamespace
+    )
+    self.assertIs(converted.__class__, _py_types.SimpleNamespace)
+    self.assertIs(converted.d.a.__class__, _py_types.SimpleNamespace)
+    self.assertEqual(converted, output_class)
+
+  def test_output_class_any_order_dependent(self):
+    class_a = dataclasses.make_dataclass('A', [])
+    class_b = dataclasses.make_dataclass(
+        'B', [('x', list[class_a]), ('y', list[Any])]
+    )
+    class_c = dataclasses.make_dataclass(
+        'C', [('x', list[Any]), ('y', list[class_a])]
+    )
+
+    o = fns.obj()
+    o = fns.obj(x=[o], y=[o])
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'same object is reached with different classes',
+    ):
+      _ = o.to_py(output_class=class_b)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'same object is reached with different classes',
+    ):
+      _ = o.to_py(output_class=class_c)
+
+  def test_output_class_converts_empty_obj_to_int(self):
+    self.assertEqual(py_conversions.to_py(fns.new(), output_class=int), 0)
+
+  def test_output_class_fails_with_object_id(self):
+    with self.assertRaisesRegex(
+        ValueError, 'object_id is not supported with output_primitive_type'
+    ):
+      _ = py_conversions.to_py(fns.new().no_bag(), output_class=int)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='_Any', output_class=Any),
+      dict(testcase_name='list[Any]', output_class=list[Any]),
+      dict(testcase_name='_None', output_class=None),
+  )
+  def test_output_class_any_with_primitive_list(self, output_class):
+    root = fns.list([1, 2, 3])
+    converted = py_conversions.to_py(root, output_class=output_class)
+    self.assertEqual(converted, [1, 2, 3])
+    self.assertIs(converted.__class__, list)
+
+  def test_output_class_any_with_complex_object(self):
+    @dataclasses.dataclass
+    class Obj2:
+      o1: Any
+      o2: Obj1
+      list1: list[Any]
+      list2: Any
+      dict1: dict[str, Any]
+      dict2: Any
+      i: int
+
+    koda_obj_1 = lambda: fns.obj(a=1, b='x')
+    koda_obj_2 = lambda: fns.obj(a=2, b='y')
+    koda_list = lambda: fns.list([koda_obj_1(), koda_obj_2()])
+    koda_dict = lambda: fns.dict({'a': koda_obj_1(), 'b': koda_obj_2()})
+    root = fns.new(
+        o1=koda_obj_1(),
+        o2=koda_obj_2(),
+        list1=koda_list(),
+        list2=koda_list(),
+        dict1=koda_dict(),
+        dict2=koda_dict(),
+        i=fns.int64(3),
+    )
+
+    o1 = Obj1(a=1, b='x')
+    o2 = Obj1(a=2, b='y')
+    l = [o1, o2]
+    d = {'a': o1, 'b': o2}
+    root_obj = Obj2(o1=o1, o2=o2, i=3, list1=l, list2=l, dict1=d, dict2=d)
+    converted = py_conversions.to_py(root, output_class=Obj2)
+    self.assertEqual(converted, root_obj)
+
+  def test_to_py_ignored_nested_object(self):
+    @dataclasses.dataclass
+    class Target:
+      text: str
+
+    inner = fns.obj(a=1)
+    docs = fns.list([inner])
+    root = fns.new(text='hello', docs=docs)
+
+    converted = py_conversions.to_py(root, output_class=Target)
+    self.assertEqual(converted.text, 'hello')
+    self.assertFalse(hasattr(converted, 'docs'))
+
+  def test_to_py_untyped_cache_pollution(self):
+    @dataclasses.dataclass
+    class TargetClass:
+      list_of_any: list[Any]
+      direct_obj: Obj1
+
+    koda_obj = fns.obj(a=1, b='x')
+    koda_obj_2 = fns.obj(a=2, b='y')
+    koda_list = fns.list([koda_obj, koda_obj])
+    root = fns.new(
+        list_of_any=koda_list,
+        direct_obj=koda_obj_2,
+    )
+
+    o1 = Obj1(a=1, b='x')
+    o2 = Obj1(a=2, b='y')
+    expected = TargetClass(list_of_any=[o1, o1], direct_obj=o2)
+    converted = py_conversions.to_py(root, output_class=TargetClass)
+    self.assertEqual(converted, expected)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='_Any', output_class=Any),
+      dict(testcase_name='dict[Any, Any]', output_class=dict[Any, Any]),
+      dict(testcase_name='_None', output_class=None),
+  )
+  def test_output_class_any_with_primitive_dict(self, output_class):
+    root = fns.dict({1: 2, 3: 4})
+    converted = py_conversions.to_py(root, output_class=output_class)
+    self.assertEqual(converted, {1: 2, 3: 4})
+    self.assertIs(converted.__class__, dict)
+
+  def test_output_class_any_type_fails_if_not_specified(self):
+    @dataclasses.dataclass
+    class Obj:
+      a: int
+      b: str
+      c: Any
+
+    with self.assertRaisesRegex(
+        TypeError, "missing 1 required positional argument: 'c'"
+    ):
+      _ = py_conversions.to_py(fns.obj(a=1, b='x'), output_class=Obj)
+
+  def test_sparse_obj_with_output_class_with_any(self):
+    s = fns.obj(x=[1, 2, None, 3, None])
+
+    @dataclasses.dataclass
+    class SparseObj:
+      x: list[Any]
+
+    self.assertEqual(
+        s.to_py(output_class=SparseObj), SparseObj(x=[1, 2, None, 3, None])
+    )
+
+  def test_output_class_missing_data_works_with_any(self):
+    @dataclasses.dataclass
+    class ObjTwoAttrs:
+      a: Any
+      b: int
+
+    o = fns.obj(a=fns.int32(None), b=1)
+    res = py_conversions.to_py(o, output_class=ObjTwoAttrs)
+    self.assertEqual(res, ObjTwoAttrs(a=None, b=1))
+
+  def test_dict_with_obj_keys(self):
+    root = mutable_obj()
+    root.dict_value = fns.dict()
+    k1 = fns.obj(a=1)
+    k2 = fns.list([1, 2])
+    k3 = fns.new(b=2)
+    k4 = fns.dict({'c': 3})
+    root.dict_value[k1] = 1
+    root.dict_value[k2] = 2
+    root.dict_value[k3] = 3
+    root.dict_value[k4] = 4
+    py_obj = py_conversions.to_py(root, max_depth=4)
+
+    root_keys = root.dict_value.get_keys()
+    py_obj_keys = ds(list(py_obj.dict_value.keys())).with_bag(root.get_bag())
+    testing.assert_unordered_equal(root_keys, py_obj_keys)
+
+    self.assertEqual(py_obj.dict_value[k1.no_bag()], 1)
+    self.assertEqual(
+        py_obj.dict_value[k2.no_bag().with_schema(schema_constants.OBJECT)], 2
+    )
+    self.assertEqual(
+        py_obj.dict_value[k3.no_bag().with_schema(schema_constants.OBJECT)], 3
+    )
+    self.assertEqual(
+        py_obj.dict_value[k4.no_bag().with_schema(schema_constants.OBJECT)], 4
+    )
+
+  def test_dict_with_obj_keys_with_schema(self):
+    root = mutable_obj()
+    schema = root.get_bag().new_schema(a=schema_constants.INT32)
+
+    k1 = fns.new(a=1, schema=schema)
+    k2 = fns.new(a=2, schema=schema)
+    root.dict_value = fns.dict(key_schema=k1.get_schema())
+
+    root.dict_value[k1] = 1
+    root.dict_value[k2] = 2
+    py_obj = py_conversions.to_py(root, max_depth=4)
+
+    root_keys = root.dict_value.get_keys()
+    py_obj_keys = ds(list(py_obj.dict_value.keys())).with_bag(root.get_bag())
+    testing.assert_unordered_equal(root_keys, py_obj_keys)
+
+    self.assertEqual(py_obj.dict_value[k1.no_bag()], 1)
+    self.assertEqual(py_obj.dict_value[k2.no_bag()], 2)
+
+  def test_dict_with_zero_code_key(self):
+    root = fns.obj(**{'a\0b': 1})
+    py_obj = py_conversions.to_py(root, obj_as_dict=True)
+    self.assertEqual(py_obj['a\0b'], 1)
+
+    root = fns.dict({'a\0b': 1})
+    py_obj = py_conversions.to_py(root, obj_as_dict=True)
+    self.assertEqual(py_obj['a\0b'], 1)
+
+  def test_list_obj(self):
+    self.assertEqual(py_conversions.to_py(fns.obj(fns.list([1, 2]))), [1, 2])
+
+  def test_object_list_reachable_as_entity(self):
+    db = object_factories.mutable_bag()
+    lst = db.list([10, 20, 30])
+    parent = db.new(lst=lst)
+
+    o = ds([parent.embed_schema(), lst.embed_schema()])
+
+    @dataclasses.dataclass
+    class Obj:
+      lst: list[int]
+
+    self.assertEqual(
+        py_conversions.to_py(o), [Obj(lst=[10, 20, 30]), [10, 20, 30]]
+    )
+
+  def test_dict_obj(self):
+    self.assertEqual(py_conversions.to_py(fns.obj(fns.dict({1: 2}))), {1: 2})
+
+  def test_fallbacks(self):
+    x = fns.new(x=1)
+    fallback_bag = object_factories.mutable_bag()
+    fallback_bag[x].set_attr('y', 'abc')
+    x = x.enriched(fallback_bag)
+    self.assertEqual(
+        py_conversions.to_py(x, obj_as_dict=True), {'x': 1, 'y': 'abc'}
+    )
+
+    @dataclasses.dataclass
+    class Obj:
+      x: int
+      y: str
+
+    self.assertEqual(
+        py_conversions.to_py(x, obj_as_dict=False), Obj(x=1, y='abc')
+    )
+
+  def test_self_reference_object(self):
+    with self.subTest('in_attribute'):
+      root = mutable_obj()
+      root.x = fns.obj()
+      root.x.y = root
+      py_obj = py_conversions.to_py(root)
+      self.assertEqual(id(py_obj.x.y), id(py_obj))
+      py_obj = py_conversions.to_py(root, obj_as_dict=True)
+      self.assertEqual(id(py_obj['x']['y']), id(py_obj))
+
+    with self.subTest('in_dict'):
+      root = mutable_obj()
+      root.x = fns.dict({'y': root})
+      py_obj = py_conversions.to_py(root)
+      self.assertEqual(id(py_obj.x['y']), id(py_obj))
+      py_obj = py_conversions.to_py(root, obj_as_dict=True)
+      self.assertEqual(id(py_obj['x']['y']), id(py_obj))
+
+    with self.subTest('in_list'):
+      root = mutable_obj()
+      root.a = fns.list([root])
+      py_obj = py_conversions.to_py(root)
+      self.assertEqual(id(py_obj.a[0]), id(py_obj))
+      py_obj = py_conversions.to_py(root, obj_as_dict=True)
+      self.assertEqual(id(py_obj['a'][0]), id(py_obj))
+
+  def test_self_reference_dict(self):
+    with self.subTest('in_attribute'):
+      root = fns.dict().fork_bag()
+      root['a'] = fns.obj(b=root)
+      py_obj = py_conversions.to_py(root)
+      self.assertEqual(id(py_obj['a'].b), id(py_obj))
+      py_obj = py_conversions.to_py(root, obj_as_dict=True)
+      self.assertEqual(id(py_obj['a']['b']), id(py_obj))
+
+    with self.subTest('in_list'):
+      root = fns.dict().fork_bag()
+      root['a'] = fns.list()
+      root['a'].append(root)
+      py_obj = py_conversions.to_py(root)
+      self.assertEqual(id(py_obj['a'][0]), id(py_obj))
+
+    with self.subTest('in_dict'):
+      root = fns.dict().fork_bag()
+      root['a'] = fns.dict({'b': root})
+      py_obj = py_conversions.to_py(root)
+      self.assertEqual(id(py_obj['a']['b']), id(py_obj))
+
+  def test_self_reference_list_in_dict(self):
+    with self.subTest('in_attribute'):
+      x = fns.list().fork_bag()
+      x.append(fns.obj(a=x))
+      py_obj = py_conversions.to_py(x)
+      self.assertEqual(id(py_obj[0].a), id(py_obj))
+      py_obj = py_conversions.to_py(x, obj_as_dict=True)
+      self.assertEqual(id(py_obj[0]['a']), id(py_obj))
+
+    with self.subTest('in_list'):
+      x = fns.list().fork_bag()
+      x.append(fns.list([x]))
+      py_obj = py_conversions.to_py(x)
+      self.assertEqual(id(py_obj[0][0]), id(py_obj))
+
+    with self.subTest('in_dict'):
+      x = fns.list().fork_bag()
+      x.append(fns.dict({'a': x}))
+      py_obj = py_conversions.to_py(x)
+      self.assertEqual(id(py_obj[0]['a']), id(py_obj))
+
+  def test_multiple_references(self):
+    x = mutable_obj()
+    x.foo = [1, 2]
+    x.bar = x.foo
+
+    @dataclasses.dataclass
+    class Obj:
+      foo: list[int]
+      bar: list[int]
+
+    expected = Obj(foo=[1, 2], bar=[1, 2])
+
+    py_obj = py_conversions.to_py(x)
+
+    self.assertEqual(py_obj, expected)
+    self.assertEqual(expected, py_obj)
+
+  def test_recursion_beyond_depth(self):
+    x = fns.new().with_attr('__qualname__', '<lambda>')
+    y = fns.new(x=x).with_attr('__qualname__', '<lambda>')
+    py_obj = fns.list([y]).to_py(max_depth=1)
+
+    self.assertEqual(py_obj, [y])
+
+  def test_slice_without_bag(self):
+    s = ds([[1, 2], [3, 4, 5]])
+    py_obj = py_conversions.to_py(s)
+    expected = [[1, 2], [3, 4, 5]]
+    self.assertEqual(expected, py_obj)
+
+  def test_does_not_pollute_bag(self):
+    root = mutable_obj()
+    root.foo = fns.implode(fns.implode(ds([[1, 2], [3, 4, 5]])))
+    old_data_repr = repr(root.get_bag())
+    py_conversions.to_py(root.foo[:][:])
+    self.assertEqual(old_data_repr, repr(root.get_bag()))
+
+  def test_max_depth(self):
+    x = fns.obj(
+        a=fns.obj(x=fns.obj(y=123)),
+        b=fns.list([12, 13]),
+        c=fns.dict({14: 15}),
+        d=11,
+        e=fns.list([[1, 2], [3, 4]]),
+        f=fns.new(g=fns.new(h=17)),
+    )
+
+    testing.assert_equal(py_conversions.to_py(x, max_depth=0), x)
+
+    res = py_conversions.to_py(x, max_depth=1)
+    testing.assert_equal(res.a, x.a)
+    testing.assert_equal(res.b, x.b)
+    testing.assert_equal(res.c, x.c)
+    self.assertEqual(res.d, 11)
+    testing.assert_equal(res.e, x.e)
+    testing.assert_equal(res.f, x.f)
+
+    res = py_conversions.to_py(x, max_depth=2)
+    testing.assert_equal(res.a.x, x.a.x)
+    self.assertEqual(res.b, [12, 13])
+    self.assertEqual(res.c, {14: 15})
+    self.assertEqual(res.d, 11)
+    testing.assert_equal(res.e[0], x.e[0])
+    testing.assert_equal(res.e[1], x.e[1])
+    self.assertEqual(
+        res.f, dataclasses.make_dataclass('Obj', [('g', Any)])(g=x.f.g)
+    )
+    testing.assert_equal(res.f.g, x.f.g)
+
+    res = py_conversions.to_py(x, max_depth=2, obj_as_dict=True)
+    testing.assert_equal(res['a']['x'], x.a.x)
+    self.assertEqual(res['b'], [12, 13])
+    self.assertEqual(res['c'], {14: 15})
+    self.assertEqual(res['d'], 11)
+    testing.assert_equal(res['e'][0], x.e[0])
+    testing.assert_equal(res['e'][1], x.e[1])
+    testing.assert_equal(res['f']['g'], x.f.g)
+
+    res = py_conversions.to_py(x, max_depth=3)
+    self.assertEqual(
+        res.f.g, dataclasses.make_dataclass('Obj', [('h', Any)])(h=17)
+    )
+
+    self.assertEqual(
+        py_conversions.to_py(x, max_depth=3, obj_as_dict=True),
+        {
+            'a': {'x': {'y': 123}},
+            'b': [12, 13],
+            'c': {14: 15},
+            'd': 11,
+            'e': [[1, 2], [3, 4]],
+            'f': {'g': {'h': 17}},
+        },
+    )
+
+    x3 = py_conversions.to_py(x, max_depth=3)
+    x_full = py_conversions.to_py(x, max_depth=-1)
+    self.assertEqual(x3, x_full)
+
+    x = ds([[1, 2], [3, 4]])
+    self.assertEqual(py_conversions.to_py(x, max_depth=0), [[1, 2], [3, 4]])
+
+  def test_max_depth_on_slice(self):
+    @dataclasses.dataclass
+    class Obj0:
+      x: Any
+
+    @dataclasses.dataclass
+    class Obj1:  # pylint: disable=redefined-outer-name
+      y: Any
+
+    @dataclasses.dataclass
+    class Obj2:
+      z: Any
+
+    o1_level2 = fns.obj(z=1)
+    o2_level2 = fns.obj(z=2)
+
+    o1_level1 = fns.obj(y=o1_level2)
+    o2_level1 = fns.obj(y=o2_level2)
+
+    o1 = fns.obj(x=o1_level1)
+    o2 = fns.obj(x=o2_level1)
+    x = ds([o1, o2])
+
+    self.assertEqual(py_conversions.to_py(x, max_depth=0), [o1, o2])
+
+    self.assertEqual(
+        py_conversions.to_py(x, max_depth=1), [Obj0(o1_level1), Obj0(o2_level1)]
+    )
+    self.assertEqual(
+        py_conversions.to_py(x, max_depth=2),
+        [Obj0(Obj1(o1_level2)), Obj0(Obj1(o2_level2))],
+    )
+    self.assertEqual(
+        py_conversions.to_py(x, max_depth=3),
+        [Obj0(Obj1(Obj2(1))), Obj0(Obj1(Obj2(2)))],
+    )
+
+  def test_include_missing_attrs(self):
+    p = kde.schema.new_schema(
+        x=schema_constants.INT32, y=schema_constants.INT32
+    ).eval()
+    x = ds([fns.new(x=1, y=2, schema=p), fns.new(x=3, schema=p)])
+    self.assertEqual(
+        py_conversions.to_py(x, obj_as_dict=True, include_missing_attrs=False),
+        [{'x': 1, 'y': 2}, {'x': 3}],
+    )
+
+    self.assertEqual(
+        py_conversions.to_py(x, obj_as_dict=True, include_missing_attrs=True),
+        [{'x': 1, 'y': 2}, {'x': 3, 'y': None}],
+    )
+
+    self.assertIsNone(py_conversions.to_py(x, include_missing_attrs=False)[1].y)
+    self.assertIsNone(py_conversions.to_py(x, include_missing_attrs=True)[1].y)
+
+  @parameterized.named_parameters(
+      ('int', 5),
+      ('int list', [1, 2]),
+      ('int two-dimensional list', [[1, 2], [3, 4]]),
+      ('float', 1.0),
+      ('inf', float('inf')),
+      ('true', True),
+      ('false', False),
+      ('none', None),
+      ('string', 'abc'),
+      ('bytes', b'abc'),
+  )
+  def test_primitive_data(self, expected):
+    self.assertEqual(py_conversions.to_py(ds(expected)), expected)
+
+  def test_nan(self):
+    self.assertTrue(math.isnan(py_conversions.to_py(ds(float('nan')))))
+
+    res = py_conversions.to_py(fns.obj(x=float('nan')))
+    self.assertTrue(math.isnan(res.x))
+
+    res = py_conversions.to_py(fns.new(x=float('nan')))
+    self.assertTrue(math.isnan(res.x))
+
+    res = py_conversions.to_py(fns.obj(x=float('nan')), obj_as_dict=True)
+    self.assertTrue(math.isnan(res['x']))
+
+    res = py_conversions.to_py(fns.list([float('nan')]))
+    self.assertTrue(math.isnan(res[0]))
+
+    res = py_conversions.to_py(fns.dict({1: float('nan')}))
+    self.assertTrue(math.isnan(res[1]))
+
+  def test_empty_object(self):
+    x = fns.obj()
+    self.assertEqual(py_conversions.to_py(x), {})
+    self.assertEqual(py_conversions.to_py(x, obj_as_dict=True), {})
+
+  def test_empty_entity(self):
+    entity = fns.new()
+    self.assertEqual(py_conversions.to_py(entity), {})
+    self.assertEqual(py_conversions.to_py(entity, obj_as_dict=True), {})
+
+  def test_obj_as_dict_with_output_class(self):
+    x = fns.list([1, 2])
+    with self.assertRaisesRegex(
+        ValueError,
+        'obj_as_dict cannot be used with output_class',
+    ):
+      _ = py_conversions.to_py(x, obj_as_dict=True, output_class=list[int])
+
+  def test_named_schema(self):
+    x = fns.new(x=123, schema='named_schema')
+    res = py_conversions.to_py(x)
+    expected = dataclasses.make_dataclass('named_schema', [('x', Any)])(x=123)
+    self.assertEqual(
+        res,
+        expected,
+    )
+    self.assertEqual(
+        res.__class__.__name__,
+        'named_schema',
+    )
+
+  def test_itemid_dataslice(self):
+    a = fns.new(x=1).get_itemid()
+    b = fns.new(x=2).get_itemid()
+    x = ds([a, b], schema_constants.ITEMID)
+    self.assertEqual(
+        py_conversions.to_py(x),
+        [
+            a,
+            b,
+        ],
+    )
+
+  def test_itemid_list(self):
+    with self.subTest('list_of_entities'):
+      a = fns.new(x=1).get_itemid()
+      b = fns.new(x=2).get_itemid()
+      x = fns.list([a, b], item_schema=schema_constants.ITEMID)
+      self.assertEqual(py_conversions.to_py(x), [a, b])
+
+    with self.subTest('list_of_objects'):
+      a = fns.obj(x=1).get_itemid()
+      b = fns.obj(x=2).get_itemid()
+      x = fns.list([a, b], item_schema=schema_constants.ITEMID)
+      self.assertEqual(py_conversions.to_py(x), [a, b])
+
+    with self.subTest('list_of_lists'):
+      a = fns.list([1, 2]).get_itemid()
+      b = fns.list([3, 4]).get_itemid()
+      x = fns.list([a, b], item_schema=schema_constants.ITEMID)
+      self.assertEqual(py_conversions.to_py(x), [a, b])
+
+    with self.subTest('list_of_dicts'):
+      a = fns.dict({'a': 1}).get_itemid()
+      b = fns.dict({'b': 2}).get_itemid()
+      x = fns.list([a, b], item_schema=schema_constants.ITEMID)
+      self.assertEqual(py_conversions.to_py(x), [a, b])
+
+  def test_schema_itemid(self):
+    a = kde.schema.new_schema(
+        value=schema_constants.OBJECT,
+        name=schema_constants.STRING,
+        score=schema_constants.FLOAT32,
+    ).get_itemid().eval()
+
+    self.assertEqual(a.to_py(), a)
+
+  def test_itemid_not_supported_with_output_class(self):
+    a = fns.new(x=1).get_itemid()
+    b = fns.new(x=2).get_itemid()
+    x = fns.list([a, b], item_schema=schema_constants.ITEMID)
+    with self.assertRaisesRegex(
+        ValueError,
+        'itemid is not supported together with output_class',
+    ):
+      _ = py_conversions.to_py(a, output_class=str)
+    with self.assertRaisesRegex(
+        ValueError,
+        'itemid is not supported together with output_class',
+    ):
+      _ = py_conversions.to_py(x, output_class=list[int])
+
+  def test_no_bag(self):
+    x = fns.list([1, 2]).no_bag()
+    testing.assert_equal(py_conversions.to_py(x), x)
+
+  def test_missing(self):
+    x = ds(None)
+    self.assertIsNone(py_conversions.to_py(x), None)
+
+    x = fns.new(x=1) & None
+    self.assertIsNone(py_conversions.to_py(x), None)
+
+    x = fns.obj(x=1) & None
+    self.assertIsNone(py_conversions.to_py(x), None)
+
+    x = fns.list([1, 2, 3]) & None
+    self.assertIsNone(py_conversions.to_py(x), None)
+
+    x = fns.dict({1: 2}) & None
+    self.assertIsNone(py_conversions.to_py(x), None)
+
+    x = fns.new(x=1).get_itemid() & None
+    self.assertIsNone(py_conversions.to_py(x), None)
+
+  def test_schema_not_supported(self):
+    schema = kde.schema.new_schema(a=schema_constants.STRING).eval()
+    with self.assertRaisesRegex(
+        ValueError,
+        'schema is not supported',
+    ):
+      _ = schema.to_py()
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'schema is not supported',
+    ):
+      _ = ds([schema]).to_py()
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'schema is not supported',
+    ):
+      _ = fns.list([schema]).to_py()
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'schema is not supported',
+    ):
+      _ = fns.dict({1: schema}).to_py()
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'schema is not supported',
+    ):
+      _ = fns.new(a=schema).to_py()
+
+  def test_missing_import(self):
+    x = fns.obj(x=1)
+    del sys.modules['koladata.base.py_conversions.dataclasses_util']
+    with self.assertRaisesRegex(
+        ValueError,
+        'could not import module koladata.base.py_conversions.dataclasses_util',
+    ):
+      _ = py_conversions.to_py(x)
+    import koladata.base.py_conversions.dataclasses_util  # pylint: disable=g-import-not-at-top
+
+    importlib.reload(koladata.base.py_conversions.dataclasses_util)
+    _ = py_conversions.to_py(x)
+
+
+class ToPytreeTest(absltest.TestCase):
+
+  def test_simple(self):
+    x = fns.obj(a=fns.obj(a=1), b=fns.list([1, 2, 3]), c=fns.dict({1: 2}))
+    self.assertEqual(
+        py_conversions.to_pytree(x),
+        {'a': {'a': 1}, 'b': [1, 2, 3], 'c': {1: 2}},
+    )
+    # Check that the attribute order is alphabetical.
+    self.assertEqual(list(py_conversions.to_pytree(x).keys()), ['a', 'b', 'c'])
+
+    p = kde.schema.new_schema(
+        x=schema_constants.INT32, y=schema_constants.INT32
+    ).eval()
+    self.assertEqual(
+        ds([fns.new(x=1, y=2, schema=p), fns.new(x=3, schema=p)]).to_pytree(
+            include_missing_attrs=False
+        ),
+        [{'x': 1, 'y': 2}, {'x': 3}]
+    )
+
+
+if __name__ == '__main__':
+  absltest.main()
