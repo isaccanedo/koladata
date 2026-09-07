@@ -13,7 +13,3 @@ In particular, Koda defines a family of data structures (DataBag, DataSlice and
 its subclasses) that represent and manipulate pieces of data, sets of objects,
 their attributes and their relations, as well as a DSL (Koda Expressions) to
 work with them.
-
-This is not an officially supported Google product.
-
-For detailed documentation and guides, check out our [documentation site](https://google.github.io/koladata/).
