@@ -1,4 +1,4 @@
-# Koladata
+## Koladata
 
 Kola Data (aka Koda) is a Python + C++ library that provides a data
 representation and domain-specific language (aka DSL) for orchestrating data
